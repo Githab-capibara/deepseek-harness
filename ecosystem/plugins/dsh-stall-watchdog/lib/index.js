@@ -42,6 +42,14 @@ const DEFAULT_REFUSAL_NUDGE_TEXT = [
 
 /** How many refused calls end a turn. */
 const DEFAULT_MAX_REFUSALS = 2;
+/** How many reads of one file a turn may issue before the plugin intervenes. */
+const DEFAULT_MAX_READS_PER_FILE = 4;
+/** The message the plugin sends when a turn keeps reading one file. */
+const DEFAULT_REREAD_NUDGE_TEXT = [
+    'Ты снова и снова читаешь один и тот же файл.',
+    'Хватит: файл уже прочитан, другое окно не добавляет ничего нового.',
+    'Действуй по тому, что уже есть: ответь, вызови другой инструмент или правь файл.',
+].join(' ');
 
 export const Config = z.object({
     /** How long a step may reason without acting before the plugin intervenes. */
@@ -52,6 +60,10 @@ export const Config = z.object({
     maxRefusals: z.number().default(DEFAULT_MAX_REFUSALS).volatile(),
     /** The message the plugin sends when a step only collects refused calls. */
     refusalNudgeText: z.string().default(DEFAULT_REFUSAL_NUDGE_TEXT).volatile(),
+    /** How many reads of one file a turn may issue before the plugin intervenes. */
+    maxReadsPerFile: z.number().default(DEFAULT_MAX_READS_PER_FILE).volatile(),
+    /** The message the plugin sends when a turn keeps reading one file. */
+    rereadNudgeText: z.string().default(DEFAULT_REREAD_NUDGE_TEXT).volatile(),
 });
 
 /**
@@ -83,12 +95,41 @@ export function readConfig(raw) {
         raw = {};
     const stallMs = Number(readField(raw.stallMs, DEFAULT_STALL_MS));
     const maxRefusals = Number(readField(raw.maxRefusals, DEFAULT_MAX_REFUSALS));
+    const maxReadsPerFile = Number(readField(raw.maxReadsPerFile, DEFAULT_MAX_READS_PER_FILE));
     return {
         stallMs: Number.isFinite(stallMs) && stallMs > 0 ? stallMs : DEFAULT_STALL_MS,
         nudgeText: String(readField(raw.nudgeText, DEFAULT_NUDGE_TEXT)),
         maxRefusals: Number.isFinite(maxRefusals) && maxRefusals > 0 ? maxRefusals : DEFAULT_MAX_REFUSALS,
         refusalNudgeText: String(readField(raw.refusalNudgeText, DEFAULT_REFUSAL_NUDGE_TEXT)),
+        maxReadsPerFile: Number.isFinite(maxReadsPerFile) && maxReadsPerFile > 0 ? maxReadsPerFile : DEFAULT_MAX_READS_PER_FILE,
+        rereadNudgeText: String(readField(raw.rereadNudgeText, DEFAULT_REREAD_NUDGE_TEXT)),
     };
+}
+
+/**
+ * The file a tool call reads, so a repeated read of one file is visible.
+ *
+ * The loop guard compares whole calls, so a model that reads the same file with
+ * a different window every time never trips it. The watchdog counts the file
+ * instead: a turn that reads one document over and over is stuck, whatever
+ * windows it asked for.
+ *
+ * @param {string} name - the tool name.
+ * @param {any} args - the tool arguments.
+ * @returns {string | undefined} the file the call reads.
+ */
+export function readTarget(name, args) {
+    if (args === null || typeof args !== 'object')
+        return undefined;
+    const text = (key) => (typeof args[key] === 'string' ? args[key] : undefined);
+    // Only the tools that fetch whole file content are counted. `grep` and
+    // `glob` ask a different question every time, so repeating them against one
+    // file is productive work, and counting it would stop a legitimate search.
+    if (name === 'read' || name === 'read_file' || name === 'view')
+        // This runtime's read tool spells it `file_path`; `path` and `file` are
+        // the spellings the other carriers use, and both are accepted.
+        return text('file_path') ?? text('path') ?? text('file') ?? text('filename');
+    return undefined;
 }
 
 /**
@@ -135,6 +176,24 @@ function isRefusal(result) {
 }
 
 /**
+ * End the current turn and start the next one with a message.
+ *
+ * The turn is cancelled first: the step is already running, so steering it
+ * would only queue a message for a step that never ends.
+ *
+ * @param {any} agent - the agent whose turn ends.
+ * @param {string} reason - why the turn ends.
+ * @param {string} text - the message that starts the next turn.
+ */
+function endTurn(agent, reason, text) {
+    agent.cancel({ kind: 'hook', reason });
+    agent.followup(createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'user' },
+    }));
+}
+
+/**
  * Install the plugin.
  *
  * @param {any} ctx - the plugin context.
@@ -163,6 +222,17 @@ export async function apply(ctx, config) {
 
     /** The turn each agent is currently in, so a new turn resets productivity. */
     const lastTurn = new WeakMap();
+    /**
+     * How many times the current turn read each file, counted per turn.
+     *
+     * The loop guard fingerprints whole calls, so a model that re-reads one
+     * file with a new window every time looks like a new call to it. This
+     * counter ignores the window and counts the file, which catches the loop
+     * the real trajectory fell into.
+     */
+    const readsInTurn = new WeakMap();
+    /** Whether the reread interrupt already fired in the current turn. */
+    const rereadSpoken = new WeakMap();
 
     /**
      * The watchdog's own state for one agent.
@@ -179,6 +249,42 @@ export async function apply(ctx, config) {
         return state;
     };
 
+    /**
+     * Whether this turn already re-read one file more than the budget allows.
+     *
+     * The call is counted whether or not it succeeds: a read that fails is not
+     * a new result, and a model that re-reads a file after every refusal is
+     * spinning in place. The interrupt fires once per turn, because ending the
+     * turn twice only wastes the budget the model needs to answer.
+     *
+     * @param {any} agent - the agent that issued the call.
+     * @param {any} execution - the tool execution.
+     */
+    const checkReread = (agent, execution) => {
+        if (agent === undefined || rereadSpoken.get(agent) === true)
+            return;
+        const target = readTarget(execution?.name, execution?.arguments);
+        if (target === undefined)
+            return;
+        let counts = readsInTurn.get(agent);
+        if (counts === undefined) {
+            counts = new Map();
+            readsInTurn.set(agent, counts);
+        }
+        const seen = (counts.get(target) ?? 0) + 1;
+        counts.set(target, seen);
+        if (seen < settings.maxReadsPerFile)
+            return;
+        rereadSpoken.set(agent, true);
+        note(`turn read ${target} ${seen} times; ending the turn`);
+        try {
+            endTurn(agent, 'dsh-stall-watchdog: the turn keeps reading one file', settings.rereadNudgeText);
+        }
+        catch (error) {
+            note(`the reread interrupt failed: ${String(error)}`);
+        }
+    };
+
     // `agent/pre-step` is a waterfall: the listener must delegate, or the
     // next listener receives no decision at all.
     ctx.on('agent/pre-step', async ({ agent, turn, step }, next) => {
@@ -187,6 +293,8 @@ export async function apply(ctx, config) {
         // turn's productivity.
         if (watch.turn !== lastTurn.get(agent)) {
             productiveTurns.set(agent, false);
+            readsInTurn.set(agent, new Map());
+            rereadSpoken.set(agent, false);
             lastTurn.set(agent, watch.turn);
         }
         stateOf(agent).current = watch;
@@ -196,8 +304,10 @@ export async function apply(ctx, config) {
     // A real tool call marks the turn productive: the agent is acting, and a
     // long pause between calls is not a stall.
     ctx.on('tools/execute', (execution, next) => {
-        if (execution?.agent !== undefined)
-            productiveTurns.set(execution.agent, true);
+        const agent = execution?.agent;
+        if (agent !== undefined)
+            productiveTurns.set(agent, true);
+        checkReread(agent, execution);
         return next();
     });
 
@@ -240,14 +350,7 @@ export async function apply(ctx, config) {
         watch.spoken = true;
         note(`step ${watch.turn}/${watch.step} collected ${watch.refusals} refused calls; ending the turn`);
         try {
-            agent.cancel({ kind: 'hook', reason: 'dsh-stall-watchdog: the step only collected refused tool calls' });
-            agent.followup(createUserMessage({
-                content: [{
-                    type: 'text',
-                    text: settings.refusalNudgeText,
-                }],
-                source: { kind: 'user' },
-            }));
+            endTurn(agent, 'dsh-stall-watchdog: the step only collected refused tool calls', settings.refusalNudgeText);
         }
         catch (error) {
             note(`the refusal interrupt failed: ${String(error)}`);
@@ -277,14 +380,7 @@ export async function apply(ctx, config) {
                     watch.spoken = true;
                     note(`turn ${watch.turn} produced nothing for ${Math.round((now - watch.lastActivity) / 1000)}s; interrupting it`);
                     try {
-                        // The step is already running, so steering it would only
-                        // queue a message for a step that never ends. The turn
-                        // is cancelled first and the nudge starts the next one.
-                        watch.agent.cancel({ kind: 'hook', reason: 'dsh-stall-watchdog: the step reasoned without acting' });
-                        watch.agent.followup(createUserMessage({
-                            content: [{ type: 'text', text: settings.nudgeText }],
-                            source: { kind: 'user' },
-                        }));
+                        endTurn(watch.agent, 'dsh-stall-watchdog: the step reasoned without acting', settings.nudgeText);
                     }
                     catch (error) {
                         note(`the steer failed: ${String(error)}`);

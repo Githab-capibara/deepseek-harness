@@ -97,7 +97,60 @@ await handlers['tools/execute']({ agent, name: 'read', callId: 'c5', arguments: 
 handlers['agent/assistant-stream']({ agent, frame: { chunk: { type: 'reasoning-delta', index: 0, text: 'thinking' } } })
 await new Promise((resolve) => setTimeout(resolve, 16000))
 events.push({ case: 'productive turn', cancelled: cancelled.length, followedUp: followedUp.length })
+// --- 6. the real trajectory: one file, read through 22 different windows ---
+// The loop guard fingerprints whole calls, so every window looks like a new
+// call and the repeat group never fills. The watchdog counts the file.
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+const target = '/home/d/my/fs-rs/docs/adr/ADR-05-foq-as-the-only-local-model.md'
+for (const offset of [0, 43, 29, 29, 40, 36, 52, 60, 68]) {
+  handlers['tools/execute']({ agent, name: 'read', callId: `w${offset}`, arguments: { file_path: target, offset } },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({
+  case: 'reread windows',
+  cancelled: cancelled.length,
+  followedUp: followedUp.length,
+  nudge: followedUp[0]?.content?.[0]?.text ?? null,
+})
+// --- 7. a distinct file on every call is not a loop ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+for (const index of [1, 2, 3, 4, 5, 6, 7, 8]) {
+  handlers['tools/execute']({ agent, name: 'read', callId: `d${index}`, arguments: { file_path: `/repo/file${index}.ts` } },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({ case: 'distinct files', cancelled: cancelled.length, followedUp: followedUp.length })
+// --- 8. a turn that re-reads after the interrupt may still read that file ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+for (const index of [1, 2]) {
+  handlers['tools/execute']({ agent, name: 'read', callId: `fresh${index}`, arguments: { file_path: target } },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({ case: 'fresh turn', cancelled: cancelled.length, followedUp: followedUp.length })
 
+// --- 9. repeating grep against one file is productive, not a reread loop ---
+// The trajectory showed a model that read a file once, then grepped it with
+// a new pattern each time until it found the line it wanted. That is the
+// search working, so those calls must not be counted as reads.
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+handlers['tools/execute']({ agent, name: 'read', callId: 's1', arguments: { file_path: target } },
+  async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+for (const index of [1, 2, 3, 4, 5, 6, 7, 8]) {
+  handlers['tools/execute']({ agent, name: 'grep', callId: `g${index}`, arguments: { pattern: `Rule ${index}`, path: target } },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({ case: 'repeated grep', cancelled: cancelled.length, followedUp: followedUp.length })
 process.stdout.write(JSON.stringify(events))
 // The watchdog keeps a timer alive; the driver ends the process itself.
 process.exit(0)
@@ -149,6 +202,30 @@ def main() -> int:
         failures.append(f'a turn that already acted was interrupted: {productive}')
     else:
         print('OK   a turn that already acted is not interrupted')
+
+    reread = next((case for case in cases if case['case'] == 'reread windows'), None)
+    if reread is None or reread['cancelled'] != 1 or reread['followedUp'] != 1:
+        failures.append(f'the reread loop was not interrupted: {reread}')
+    else:
+        print('OK   a turn that reads one file through many windows is interrupted')
+
+    distinct = next((case for case in cases if case['case'] == 'distinct files'), None)
+    if distinct is None or distinct['cancelled'] != 0:
+        failures.append(f'reading distinct files ended the turn: {distinct}')
+    else:
+        print('OK   reading distinct files is not interrupted')
+
+    fresh = next((case for case in cases if case['case'] == 'fresh turn'), None)
+    if fresh is None or fresh['cancelled'] != 0:
+        failures.append(f'the turn after the interrupt was counted again: {fresh}')
+    else:
+        print('OK   the turn after the interrupt starts its own count')
+
+    grepped = next((case for case in cases if case['case'] == 'repeated grep'), None)
+    if grepped is None or grepped['cancelled'] != 0:
+        failures.append(f'a repeated grep was treated as a reread loop: {grepped}')
+    else:
+        print('OK   repeating grep against one file is not a reread loop')
 
     for failure in failures:
         print(f'FAIL: {failure}')

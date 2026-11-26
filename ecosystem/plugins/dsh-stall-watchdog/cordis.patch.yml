@@ -8,3 +8,8 @@
         # to act. Three minutes is long enough for a hard step and short
         # enough that the user sees a reply rather than a spinner.
         stallMs: 180000
+        # The loop guard fingerprints whole calls, so a model that re-reads one
+        # file through a new window each time never fills a repeat group. The
+        # watchdog counts the file instead: a turn that reads one document more
+        # than this many times is interrupted and told to act on what it has.
+        maxReadsPerFile: 4
