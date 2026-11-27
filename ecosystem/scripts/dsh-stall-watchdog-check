@@ -10,7 +10,7 @@ import subprocess
 PLUGIN = '/home/d/.dsh/profiles/headless/node_modules/dsh-stall-watchdog/lib/index.js'
 
 SCRIPT = r'''
-import { apply } from 'file://PLUGIN_PATH'
+import { apply, readTarget } from 'file://PLUGIN_PATH'
 
 const events = []
 const cancelled = []
@@ -105,6 +105,24 @@ followedUp.length = 0
 turn += 1; step += 1
 handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
 const target = '/home/d/my/fs-rs/docs/adr/ADR-05-foq-as-the-only-local-model.md'
+const extractor = [
+  `cat ${target}`,
+  `head -n 60 ${target}`,
+  `sed -n '60,120p' ${target}`,
+  `sed -n "60,120p" ${target}`,
+  `tail -n 30 ${target}`,
+  `cat "${target}"`,
+  'FOO=1 cat ' + target,
+  `cat ${target} | grep -c x`,
+  `grep -n must ${target} && wc -l ${target}`,
+  `cat ${target} > /tmp/opencode-reread-check.out`,
+  `diff ${target} ${target}`,
+  'cat SPEC.md',
+  'xxd ' + target,
+]
+const readCommands = extractor.slice(0, 7)
+const notReadCommands = extractor.slice(7)
+
 for (const offset of [0, 43, 29, 29, 40, 36, 52, 60, 68]) {
   handlers['tools/execute']({ agent, name: 'read', callId: `w${offset}`, arguments: { file_path: target, offset } },
     async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
@@ -151,6 +169,51 @@ for (const index of [1, 2, 3, 4, 5, 6, 7, 8]) {
     async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
 }
 events.push({ case: 'repeated grep', cancelled: cancelled.length, followedUp: followedUp.length })
+// --- 10. a model reads file through ?bash cat/head/sed instead of the read tool ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+const shellWindows = [
+  { command: `cat ${target}` },
+  { command: `head -n 60 ${target}` },
+  { command: `sed -n '60,120p' ${target}` },
+  { command: `tail -n 30 ${target}` },
+]
+for (let index = 0; index < shellWindows.length; index += 1) {
+  handlers['tools/execute']({ agent, name: 'bash', callId: `sh${index}`, arguments: shellWindows[index] },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({ case: 'shell reread', cancelled: cancelled.length, followedUp: followedUp.length })
+
+// --- 11. a shell command that only mentions a path is not a reread ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+const notReads = [
+  { command: `grep -n must ${target}` },
+  { command: `grep -n must ${target} && wc -l ${target}` },
+  { command: `cat ${target} | grep -c x` },
+  { command: `cat ${target} > /tmp/opencode-reread-check.out` },
+  { command: `diff ${target} ${target}` },
+]
+for (let index = 0; index < notReads.length; index += 1) {
+  handlers['tools/execute']({ agent, name: 'bash', callId: `ns${index}`, arguments: notReads[index] },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({ case: 'shell non-read', cancelled: cancelled.length, followedUp: followedUp.length })
+events.push({ case: 'wanted', readCommands, notReadCommands })
+
+// --- 12. the extractor rejects the shapes that must never be counted ---
+
+for (let index = 0; index < extractor.length; index += 1) {
+  events.push({
+    case: 'extractor',
+    command: extractor[index],
+    got: readTarget('bash', { command: extractor[index] }),
+  })
+}
 process.stdout.write(JSON.stringify(events))
 // The watchdog keeps a timer alive; the driver ends the process itself.
 process.exit(0)
@@ -221,6 +284,27 @@ def main() -> int:
     else:
         print('OK   the turn after the interrupt starts its own count')
 
+    shell_reread = next((case for case in cases if case['case'] == 'shell reread'), None)
+    if shell_reread is None or shell_reread['cancelled'] != 1 or shell_reread['followedUp'] != 1:
+        failures.append(f'a re-read through the shell was not interrupted: {shell_reread}')
+    else:
+        print('OK   a turn that re-reads one file through the shell is interrupted')
+
+    shell_non_read = next((case for case in cases if case['case'] == 'shell non-read'), None)
+    if shell_non_read is None or shell_non_read['cancelled'] != 0:
+        failures.append(f'a shell command that only mentions a path was counted: {shell_non_read}')
+    else:
+        print('OK   a shell command that only mentions a path is not counted')
+
+    wanted = next((case for case in cases if case['case'] == 'wanted'), {})
+    should_read = set(wanted.get('readCommands', []))
+    got_reads = {case['command'] for case in cases if case.get('case') == 'extractor' and case.get('got') is not None}
+    if got_reads != should_read:
+        for command in sorted(got_reads ^ should_read):
+            failures.append(f'readTarget classified {command!r} wrongly')
+    if not failures:
+        print('OK   readTarget separates shell reads from commands that only mention a path')
+
     grepped = next((case for case in cases if case['case'] == 'repeated grep'), None)
     if grepped is None or grepped['cancelled'] != 0:
         failures.append(f'a repeated grep was treated as a reread loop: {grepped}')
@@ -231,7 +315,8 @@ def main() -> int:
         print(f'FAIL: {failure}')
     if failures:
         return 1
-    print('\nOK: the watchdog ends a turn that only thinks and a turn that only collects refusals')
+    print('\nOK: the watchdog ends a turn that only thinks, a turn that only collects refusals, '
+          'and a turn that re-reads one file through any reader it can reach')
     return 0
 
 

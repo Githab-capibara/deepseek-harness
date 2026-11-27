@@ -107,6 +107,58 @@ export function readConfig(raw) {
 }
 
 /**
+ * The file a shell command reads, when it reads exactly one.
+ *
+ * The command must reduce to one of the known read-only viewers with one path
+ * argument, optionally wrapped in flags. Anything else returns undefined: a
+ * pipeline, a redirect, a write, or an unknown command is not a re-read the
+ * watchdog has a right to count.
+ *
+ * @param {string | undefined} command - the raw shell command.
+ * @returns {string | undefined} the file the command reads.
+ */
+function shellReadTarget(command) {
+    if (command === undefined)
+        return undefined;
+    const text = command.trim();
+    if (text.length === 0)
+        return undefined;
+    // Split on pipes and && only; a single command keeps its quoted segments.
+    const segments = text.split(/\|\||&&|\||\n|;/).map((part) => part.trim()).filter((part) => part.length > 0);
+    if (segments.length !== 1)
+        return undefined;
+    const segment = segments[0];
+    // Unwrap a leading environment assignment or `sudo`.
+    let words = segment.split(/\s+/);
+    while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]))
+        words.shift();
+    if (words.length === 0)
+        return undefined;
+    const program = words[0].replace(/^.*\//, '').toLowerCase();
+    const viewers = {
+        cat: 'cat',
+        head: 'head',
+        tail: 'tail',
+        sed: 'sed',
+        more: 'more',
+        less: 'less',
+    };
+    if (!(program in viewers))
+        return undefined;
+    // Flags consume the rest of their word, so a path is a word that is neither
+    // a flag nor a number a viewer like `head -n 60` would take as an argument.
+    // `sed` is the odd one: its address argument is quoted, so `'60,120p'` looks
+    // like a path until the quotes are read.
+    const isViewerArgument = (word) => word.startsWith('-') || /^\d+$/.test(word)
+        || /^['"]?\d+(,\d+)?[a-z]?['"]?$/.test(word);
+    const paths = words.slice(1).filter((word) => !isViewerArgument(word));
+    if (paths.length !== 1)
+        return undefined;
+    const target = paths[0].replace(/^['"]|['"]$/g, '');
+    return target.startsWith('/') ? target : undefined;
+}
+
+/**
  * The file a tool call reads, so a repeated read of one file is visible.
  *
  * The loop guard compares whole calls, so a model that reads the same file with
@@ -129,6 +181,15 @@ export function readTarget(name, args) {
         // This runtime's read tool spells it `file_path`; `path` and `file` are
         // the spellings the other carriers use, and both are accepted.
         return text('file_path') ?? text('path') ?? text('file') ?? text('filename');
+    // A shell command can fetch a whole file too, and a model that re-reads
+    // through `cat` instead of the read tool loops just as hard. The command is
+    // only counted when it reads one file and nothing else writes, so a build
+    // command that happens to mention a path is left alone.
+    if (name === 'bash' || name === 'shell' || name === 'local_shell') {
+        const target = shellReadTarget(text('command') ?? text('cmd'));
+        if (target !== undefined)
+            return target;
+    }
     return undefined;
 }
 

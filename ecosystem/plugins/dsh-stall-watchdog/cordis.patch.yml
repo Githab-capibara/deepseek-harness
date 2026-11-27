@@ -10,6 +10,8 @@
         stallMs: 180000
         # The loop guard fingerprints whole calls, so a model that re-reads one
         # file through a new window each time never fills a repeat group. The
-        # watchdog counts the file instead: a turn that reads one document more
-        # than this many times is interrupted and told to act on what it has.
+        # watchdog counts the file instead, through whichever reader reaches
+        # it: the read tool and a shell command that views one file. A turn that
+        # reads one document more than this many times is interrupted and told
+        # to act on what it has.
         maxReadsPerFile: 4
