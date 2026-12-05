@@ -16,3 +16,4 @@ Every post-mortem opens with an **Executive summary**: one short paragraph a bus
 | [0002](0002-js-expression-disabled-filesystem-tools.md) | Filesystem snapshot tools were permanently disabled by a literal `!!js` object |
 | [0003](0003-web-agent-gui-feedback-loop.md) | Web agent validated a replacement server instead of the GUI hosting its session |
 | [0004](0004-landlock-partial-notice-misclassified-child-failures.md) | Landlock partial-enforcement notice misclassified child failures |
+| [0005](0005-adr-index-reread-loop.md) | An ADR-by-ADR sweep re-read the same file 27 times while the guards fought each other and the code graph sat unused |
