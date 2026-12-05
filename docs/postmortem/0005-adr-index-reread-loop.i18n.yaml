@@ -1,0 +1,28 @@
+# Bilingual-pair consistency record for 0005-adr-index-reread-loop.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/postmortem/0005-adr-index-reread-loop.md
+/post-mortem-0005-an-adr-by-adr-sweep-re-read-the-same-file-27-times-while-the-guards-fought-each-other-and-the-code-graph-sat-unused:
+  en: 70468d73b4c2bf6b
+  zh: 9165d8aff68bb43c
+/post-mortem-0005-an-adr-by-adr-sweep-re-read-the-same-file-27-times-while-the-guards-fought-each-other-and-the-code-graph-sat-unused/executive-summary:
+  en: 3b8790cb0bf850b9
+  zh: ab663a4ecd98c29d
+/post-mortem-0005-an-adr-by-adr-sweep-re-read-the-same-file-27-times-while-the-guards-fought-each-other-and-the-code-graph-sat-unused/summary:
+  en: 41cc1437e8a9a343
+  zh: 04fdf9df6610ac12
+/post-mortem-0005-an-adr-by-adr-sweep-re-read-the-same-file-27-times-while-the-guards-fought-each-other-and-the-code-graph-sat-unused/impact:
+  en: 4fdc20b5586cdfac
+  zh: c7c1dec62efa4daf
+/post-mortem-0005-an-adr-by-adr-sweep-re-read-the-same-file-27-times-while-the-guards-fought-each-other-and-the-code-graph-sat-unused/timeline:
+  en: b902b1e9c22ee41c
+  zh: 3e91f314ef50d605
+/post-mortem-0005-an-adr-by-adr-sweep-re-read-the-same-file-27-times-while-the-guards-fought-each-other-and-the-code-graph-sat-unused/root-cause:
+  en: 63edc3e65bdfb6d0
+  zh: da4b08d6211f929b
+/post-mortem-0005-an-adr-by-adr-sweep-re-read-the-same-file-27-times-while-the-guards-fought-each-other-and-the-code-graph-sat-unused/guardrails-added:
+  en: 6fa30735acbc58d7
+  zh: 6745782ca1b5acdc
+/post-mortem-0005-an-adr-by-adr-sweep-re-read-the-same-file-27-times-while-the-guards-fought-each-other-and-the-code-graph-sat-unused/lessons:
+  en: a5e3e12b77efe286
+  zh: f5c06722408b5f97

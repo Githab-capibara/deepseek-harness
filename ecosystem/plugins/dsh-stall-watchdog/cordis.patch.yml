@@ -1,0 +1,17 @@
+# Bundle layer contributed by dsh-stall-watchdog.
+# It watches the live assistant stream and steers a step that only thinks.
+- insert:
+    - id: stall-watchdog
+      name: dsh-stall-watchdog
+      config:
+        # A step may reason this long without acting before the plugin asks it
+        # to act. Three minutes is long enough for a hard step and short
+        # enough that the user sees a reply rather than a spinner.
+        stallMs: 180000
+        # The loop guard fingerprints whole calls, so a model that re-reads one
+        # file through a new window each time never fills a repeat group. The
+        # watchdog counts the file instead, through whichever reader reaches
+        # it: the read tool and a shell command that views one file. A turn that
+        # reads one document more than this many times is interrupted and told
+        # to act on what it has.
+        maxReadsPerFile: 4

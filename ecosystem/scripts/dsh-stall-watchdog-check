@@ -1,0 +1,324 @@
+"""Drive the stall watchdog and report what it did.
+
+The check exercises the two interventions: a step that only reasons, and a step
+that only collects refused tool calls. In both cases the watchdog must end the
+turn and start the next one with a message that says what to do.
+"""
+import json
+import subprocess
+
+PLUGIN = '/home/d/.dsh/profiles/headless/node_modules/dsh-stall-watchdog/lib/index.js'
+
+SCRIPT = r'''
+import { apply, readTarget } from 'file://PLUGIN_PATH'
+
+const events = []
+const cancelled = []
+const followedUp = []
+let turn = 0
+let step = 0
+
+const agent = {
+  id: 'agent-1',
+  cancel: (cause) => { cancelled.push(cause) },
+  followup: (message) => { followedUp.push(message) },
+}
+
+const handlers = {}
+const agents = { list: () => [agent] }
+const ctx = {
+  logger: () => ({ info: () => {}, warn: () => {} }),
+  get: (key) => (key === 'agents' ? agents : undefined),
+  inject: (deps, callback) => { callback(ctx); return ctx; },
+  on: (event, handler) => { handlers[event] = handler; },
+  effect: (callback) => callback(),
+}
+
+await apply(ctx, { stallMs: 1000, nudgeText: 'act now', maxRefusals: 2, refusalNudgeText: 'change strategy' })
+
+// --- 1. a step that only reasons ---
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+handlers['agent/assistant-stream']({ agent, frame: { chunk: { type: 'reasoning-delta', index: 0, text: 'thinking' } } })
+await new Promise((resolve) => setTimeout(resolve, 16000))
+events.push({
+  case: 'only reasoning',
+  cancelled: cancelled.length,
+  followedUp: followedUp.length,
+  nudge: followedUp[0]?.content?.[0]?.text ?? null,
+  cause: cancelled[0]?.kind ?? null,
+})
+
+// --- 2. a step that only collects refused calls ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+const refusal = {
+  isError: true,
+  error: { message: '[LOOP_GUARD_DUPLICATE] identical tool call repeated without a new result. ACTION REQUIRED: stop repeating.' },
+  content: [{ type: 'text', text: 'blocked' }],
+}
+handlers['tools/result']({ agent, name: 'read', callId: 'c1', arguments: {} }, refusal)
+handlers['tools/result']({ agent, name: 'read', callId: 'c2', arguments: {} }, refusal)
+events.push({
+  case: 'only refusals',
+  cancelled: cancelled.length,
+  followedUp: followedUp.length,
+  nudge: followedUp[0]?.content?.[0]?.text ?? null,
+  cause: cancelled[0]?.kind ?? null,
+})
+
+// --- 3. one refusal is not enough ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+handlers['tools/result']({ agent, name: 'read', callId: 'c3', arguments: {} }, refusal)
+events.push({ case: 'one refusal', cancelled: cancelled.length, followedUp: followedUp.length })
+
+// --- 4. a successful call is not a refusal ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+handlers['tools/result']({ agent, name: 'read', callId: 'c4', arguments: {} },
+  { isError: false, value: null, content: [{ type: 'text', text: 'file body' }] })
+events.push({ case: 'success', cancelled: cancelled.length, followedUp: followedUp.length })
+
+// --- 5. a turn that already acted is not stalled, however long it thinks ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+await handlers['tools/execute']({ agent, name: 'read', callId: 'c5', arguments: {} }, async () => ({
+  isError: false, value: null, content: [{ type: 'text', text: 'file body' }],
+}))
+handlers['agent/assistant-stream']({ agent, frame: { chunk: { type: 'reasoning-delta', index: 0, text: 'thinking' } } })
+await new Promise((resolve) => setTimeout(resolve, 16000))
+events.push({ case: 'productive turn', cancelled: cancelled.length, followedUp: followedUp.length })
+// --- 6. the real trajectory: one file, read through 22 different windows ---
+// The loop guard fingerprints whole calls, so every window looks like a new
+// call and the repeat group never fills. The watchdog counts the file.
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+const target = '/home/d/my/fs-rs/docs/adr/ADR-05-foq-as-the-only-local-model.md'
+const extractor = [
+  `cat ${target}`,
+  `head -n 60 ${target}`,
+  `sed -n '60,120p' ${target}`,
+  `sed -n "60,120p" ${target}`,
+  `tail -n 30 ${target}`,
+  `cat "${target}"`,
+  'FOO=1 cat ' + target,
+  `cat ${target} | grep -c x`,
+  `grep -n must ${target} && wc -l ${target}`,
+  `cat ${target} > /tmp/opencode-reread-check.out`,
+  `diff ${target} ${target}`,
+  'cat SPEC.md',
+  'xxd ' + target,
+]
+const readCommands = extractor.slice(0, 7)
+const notReadCommands = extractor.slice(7)
+
+for (const offset of [0, 43, 29, 29, 40, 36, 52, 60, 68]) {
+  handlers['tools/execute']({ agent, name: 'read', callId: `w${offset}`, arguments: { file_path: target, offset } },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({
+  case: 'reread windows',
+  cancelled: cancelled.length,
+  followedUp: followedUp.length,
+  nudge: followedUp[0]?.content?.[0]?.text ?? null,
+})
+// --- 7. a distinct file on every call is not a loop ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+for (const index of [1, 2, 3, 4, 5, 6, 7, 8]) {
+  handlers['tools/execute']({ agent, name: 'read', callId: `d${index}`, arguments: { file_path: `/repo/file${index}.ts` } },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({ case: 'distinct files', cancelled: cancelled.length, followedUp: followedUp.length })
+// --- 8. a turn that re-reads after the interrupt may still read that file ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+for (const index of [1, 2]) {
+  handlers['tools/execute']({ agent, name: 'read', callId: `fresh${index}`, arguments: { file_path: target } },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({ case: 'fresh turn', cancelled: cancelled.length, followedUp: followedUp.length })
+
+// --- 9. repeating grep against one file is productive, not a reread loop ---
+// The trajectory showed a model that read a file once, then grepped it with
+// a new pattern each time until it found the line it wanted. That is the
+// search working, so those calls must not be counted as reads.
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+handlers['tools/execute']({ agent, name: 'read', callId: 's1', arguments: { file_path: target } },
+  async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+for (const index of [1, 2, 3, 4, 5, 6, 7, 8]) {
+  handlers['tools/execute']({ agent, name: 'grep', callId: `g${index}`, arguments: { pattern: `Rule ${index}`, path: target } },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({ case: 'repeated grep', cancelled: cancelled.length, followedUp: followedUp.length })
+// --- 10. a model reads file through ?bash cat/head/sed instead of the read tool ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+const shellWindows = [
+  { command: `cat ${target}` },
+  { command: `head -n 60 ${target}` },
+  { command: `sed -n '60,120p' ${target}` },
+  { command: `tail -n 30 ${target}` },
+]
+for (let index = 0; index < shellWindows.length; index += 1) {
+  handlers['tools/execute']({ agent, name: 'bash', callId: `sh${index}`, arguments: shellWindows[index] },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({ case: 'shell reread', cancelled: cancelled.length, followedUp: followedUp.length })
+
+// --- 11. a shell command that only mentions a path is not a reread ---
+cancelled.length = 0
+followedUp.length = 0
+turn += 1; step += 1
+handlers['agent/pre-step']({ agent, turn, step }, async () => ({ kind: 'renderContextSections' }))
+const notReads = [
+  { command: `grep -n must ${target}` },
+  { command: `grep -n must ${target} && wc -l ${target}` },
+  { command: `cat ${target} | grep -c x` },
+  { command: `cat ${target} > /tmp/opencode-reread-check.out` },
+  { command: `diff ${target} ${target}` },
+]
+for (let index = 0; index < notReads.length; index += 1) {
+  handlers['tools/execute']({ agent, name: 'bash', callId: `ns${index}`, arguments: notReads[index] },
+    async () => ({ isError: false, value: null, content: [{ type: 'text', text: 'body' }] }))
+}
+events.push({ case: 'shell non-read', cancelled: cancelled.length, followedUp: followedUp.length })
+events.push({ case: 'wanted', readCommands, notReadCommands })
+
+// --- 12. the extractor rejects the shapes that must never be counted ---
+
+for (let index = 0; index < extractor.length; index += 1) {
+  events.push({
+    case: 'extractor',
+    command: extractor[index],
+    got: readTarget('bash', { command: extractor[index] }),
+  })
+}
+process.stdout.write(JSON.stringify(events))
+// The watchdog keeps a timer alive; the driver ends the process itself.
+process.exit(0)
+'''
+
+
+def main() -> int:
+    result = subprocess.run(
+        ['node', '--input-type=module', '-e', SCRIPT.replace('PLUGIN_PATH', PLUGIN)],
+        capture_output=True, text=True, timeout=180,
+        cwd='/home/d/.dsh/profiles/headless')
+    if result.returncode != 0:
+        print('FAIL: the driver failed')
+        print(result.stderr[-1500:])
+        return 1
+    cases = json.loads(result.stdout.strip().splitlines()[-1])
+    failures = []
+
+    reasoning = next((case for case in cases if case['case'] == 'only reasoning'), None)
+    if reasoning is None or reasoning['cancelled'] != 1 or reasoning['followedUp'] != 1:
+        failures.append(f'the reasoning step was not interrupted: {reasoning}')
+    elif reasoning['nudge'] != 'act now':
+        failures.append(f'the reasoning nudge is wrong: {reasoning["nudge"]!r}')
+    else:
+        print('OK   a step that only thinks is interrupted and nudged')
+
+    refusals = next((case for case in cases if case['case'] == 'only refusals'), None)
+    if refusals is None or refusals['cancelled'] != 1 or refusals['followedUp'] != 1:
+        failures.append(f'the refusal loop was not interrupted: {refusals}')
+    elif refusals['nudge'] != 'change strategy':
+        failures.append(f'the refusal nudge is wrong: {refusals["nudge"]!r}')
+    else:
+        print('OK   a step that only collects refusals is interrupted and nudged')
+
+    one = next((case for case in cases if case['case'] == 'one refusal'), None)
+    if one is None or one['cancelled'] != 0:
+        failures.append(f'a single refusal ended the turn too early: {one}')
+    else:
+        print('OK   a single refusal does not end the turn')
+
+    success = next((case for case in cases if case['case'] == 'success'), None)
+    if success is None or success['cancelled'] != 0:
+        failures.append(f'a successful call was treated as a refusal: {success}')
+    else:
+        print('OK   a successful call is not a refusal')
+
+    productive = next((case for case in cases if case['case'] == 'productive turn'), None)
+    if productive is None or productive['cancelled'] != 0:
+        failures.append(f'a turn that already acted was interrupted: {productive}')
+    else:
+        print('OK   a turn that already acted is not interrupted')
+
+    reread = next((case for case in cases if case['case'] == 'reread windows'), None)
+    if reread is None or reread['cancelled'] != 1 or reread['followedUp'] != 1:
+        failures.append(f'the reread loop was not interrupted: {reread}')
+    else:
+        print('OK   a turn that reads one file through many windows is interrupted')
+
+    distinct = next((case for case in cases if case['case'] == 'distinct files'), None)
+    if distinct is None or distinct['cancelled'] != 0:
+        failures.append(f'reading distinct files ended the turn: {distinct}')
+    else:
+        print('OK   reading distinct files is not interrupted')
+
+    fresh = next((case for case in cases if case['case'] == 'fresh turn'), None)
+    if fresh is None or fresh['cancelled'] != 0:
+        failures.append(f'the turn after the interrupt was counted again: {fresh}')
+    else:
+        print('OK   the turn after the interrupt starts its own count')
+
+    shell_reread = next((case for case in cases if case['case'] == 'shell reread'), None)
+    if shell_reread is None or shell_reread['cancelled'] != 1 or shell_reread['followedUp'] != 1:
+        failures.append(f'a re-read through the shell was not interrupted: {shell_reread}')
+    else:
+        print('OK   a turn that re-reads one file through the shell is interrupted')
+
+    shell_non_read = next((case for case in cases if case['case'] == 'shell non-read'), None)
+    if shell_non_read is None or shell_non_read['cancelled'] != 0:
+        failures.append(f'a shell command that only mentions a path was counted: {shell_non_read}')
+    else:
+        print('OK   a shell command that only mentions a path is not counted')
+
+    wanted = next((case for case in cases if case['case'] == 'wanted'), {})
+    should_read = set(wanted.get('readCommands', []))
+    got_reads = {case['command'] for case in cases if case.get('case') == 'extractor' and case.get('got') is not None}
+    if got_reads != should_read:
+        for command in sorted(got_reads ^ should_read):
+            failures.append(f'readTarget classified {command!r} wrongly')
+    if not failures:
+        print('OK   readTarget separates shell reads from commands that only mention a path')
+
+    grepped = next((case for case in cases if case['case'] == 'repeated grep'), None)
+    if grepped is None or grepped['cancelled'] != 0:
+        failures.append(f'a repeated grep was treated as a reread loop: {grepped}')
+    else:
+        print('OK   repeating grep against one file is not a reread loop')
+
+    for failure in failures:
+        print(f'FAIL: {failure}')
+    if failures:
+        return 1
+    print('\nOK: the watchdog ends a turn that only thinks, a turn that only collects refusals, '
+          'and a turn that re-reads one file through any reader it can reach')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
